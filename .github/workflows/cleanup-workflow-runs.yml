@@ -1,0 +1,234 @@
+name: 清理工作流运行记录
+
+# 仅手动触发：Actions 页面 Run workflow，或 gh workflow run
+on:
+  workflow_dispatch:
+    inputs:
+      keep_latest:
+        description: '每个工作流保留最近 N 次运行；0 = 不保留，全部删除'
+        required: false
+        default: '0'
+        type: string
+      older_than_days:
+        description: '仅删除创建时间早于 N 天的运行；0 = 不限时间，全部删除'
+        required: false
+        default: '0'
+        type: string
+      dry_run:
+        description: '演练模式：只打印将要删除的运行，不实际删除'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  actions: write
+
+concurrency:
+  group: cleanup-workflow-runs
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    name: 删除已完成的工作流运行
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      CURRENT_RUN_ID: ${{ github.run_id }}
+      # 手动触发时 inputs 留空则回落到默认值：0 0，即删除全部已完成运行
+      KEEP_LATEST: ${{ inputs.keep_latest || '0' }}
+      OLDER_THAN_DAYS: ${{ inputs.older_than_days || '0' }}
+      DRY_RUN: ${{ inputs.dry_run || 'false' }}
+      # 两次 DELETE 之间的间隔秒数，避免触发 GitHub 二次速率限制
+      DELETE_INTERVAL_SECONDS: '1'
+
+    steps:
+      - name: 分页拉取 -> 计算计划 -> 逐条删除 -> 汇总
+        shell: bash
+        run: |
+          set +e
+          set -u
+          set -o pipefail
+
+          KEEP_LATEST="${KEEP_LATEST:-0}"
+          OLDER_THAN_DAYS="${OLDER_THAN_DAYS:-0}"
+          DRY_RUN="${DRY_RUN:-false}"
+          DELETE_INTERVAL_SECONDS="${DELETE_INTERVAL_SECONDS:-1}"
+          SUMMARY_FILE="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          EVENT_NAME="${GITHUB_EVENT_NAME:-unknown}"
+
+          WORK_DIR="$(mktemp -d)"
+          RAW_PAGES="${WORK_DIR}/run_pages.json"
+          ALL_RUNS="${WORK_DIR}/runs.json"
+          PLAN="${WORK_DIR}/plan.tsv"
+          FAILED_LIST="${WORK_DIR}/failed.tsv"
+          : > "${FAILED_LIST}"
+
+          log() { printf '%s\n' "$*"; }
+          abort_input() { printf '::error::%s\n' "$*"; exit 2; }
+          count_decision() { awk -F'\t' -v d="$1" '$1 == d { n++ } END { printf "%d\n", n + 0 }' "${PLAN}"; }
+
+          [[ "${KEEP_LATEST}" =~ ^[0-9]+$ ]] || abort_input "keep_latest 必须是非负整数，收到 '${KEEP_LATEST}'"
+          [[ "${OLDER_THAN_DAYS}" =~ ^[0-9]+$ ]] || abort_input "older_than_days 必须是非负整数，收到 '${OLDER_THAN_DAYS}'"
+          DRY_RUN="$(printf '%s' "${DRY_RUN}" | tr '[:upper:]' '[:lower:]')"
+          case "${DRY_RUN}" in
+            true|false) ;;
+            *) abort_input "dry_run 只能是 true 或 false，收到 '${DRY_RUN}'" ;;
+          esac
+
+          log "仓库：${REPO}（触发方式：${EVENT_NAME}）"
+          log "keep_latest=${KEEP_LATEST}（每个工作流保留最近 N 次，0 = 全部删除）"
+          log "older_than_days=${OLDER_THAN_DAYS}（只删早于 N 天的运行，0 = 不限制）"
+          log "dry_run=${DRY_RUN}"
+
+          log ""
+          log "=== 1/4 分页拉取全部 workflow runs ==="
+          if ! gh api --paginate --slurp \
+                -H 'Accept: application/vnd.github+json' \
+                -H 'X-GitHub-Api-Version: 2022-11-28' \
+                "/repos/${REPO}/actions/runs?per_page=100" > "${RAW_PAGES}"; then
+            log "::error::拉取 workflow runs 失败，请确认仓库 Workflow permissions 为 Read and write"
+            exit 1
+          fi
+          if ! jq '[.[].workflow_runs[]]' "${RAW_PAGES}" > "${ALL_RUNS}"; then
+            log "::error::解析 GitHub API 返回的 JSON 失败"
+            exit 1
+          fi
+          TOTAL_RUNS="$(jq 'length' "${ALL_RUNS}")"
+          log "共拉取 ${TOTAL_RUNS} 条运行记录，状态分布："
+          jq -r 'group_by(.status) | map("  - \(.[0].status // "unknown"): \(length)") | .[]' "${ALL_RUNS}"
+
+          log ""
+          log "=== 2/4 计算清理计划 ==="
+          # 候选只取 status == completed；再按终态结论、本次运行自身、keep_latest、
+          # older_than_days 逐条判定，其余一律保留。字段用 "-" 占位，避免空字段。
+          jq -r --arg current "${CURRENT_RUN_ID}" --argjson keep "${KEEP_LATEST}" --argjson days "${OLDER_THAN_DAYS}" '
+            def terminal:
+              . as $c
+              | (["success", "failure", "cancelled", "skipped", "neutral", "timed_out", "stale", "startup_failure"] | index($c)) != null;
+            def row($decision; $run; $rank; $status):
+              [$decision, ($run.id | tostring), ($rank | tostring), ($run.name // "-"),
+               ($run.created_at // "-"), ($run.conclusion // "-"), ($run.head_branch // "-"), ($status // "-")] | @tsv;
+            (
+              .[] | select(.status != "completed")
+              | row("skip_not_completed"; .; 0; .status)
+            ),
+            (
+              [ .[] | select(.status == "completed") ]
+              | group_by(.workflow_id)
+              | map(sort_by(.created_at) | reverse | to_entries | map({ rank: (.key + 1), run: .value }))
+              | add // []
+              | .[]
+              | . as $e
+              | (if ($e.run.id | tostring) == $current then "skip_self"
+                 elif ($e.run.conclusion | terminal | not) then "skip_non_terminal"
+                 elif ($keep > 0 and $e.rank <= $keep) then "skip_keep_latest"
+                 elif ($days > 0 and ((now - ($e.run.created_at | fromdateiso8601)) < ($days * 86400))) then "skip_kept_recent"
+                 else "delete" end) as $decision
+              | row($decision; $e.run; $e.rank; "completed")
+            )
+          ' "${ALL_RUNS}" > "${PLAN}"
+
+          PLANNED="$(count_decision delete)"
+          SKIP_NOT_COMPLETED="$(count_decision skip_not_completed)"
+          COMPLETED=$((TOTAL_RUNS - SKIP_NOT_COMPLETED))
+          log "completed 记录 ${COMPLETED} 条，符合删除条件 ${PLANNED} 条"
+          log "分类统计："
+          awk -F'\t' '{ n[$1]++ } END { for (k in n) printf "  - %-20s %d\n", k, n[k] }' "${PLAN}" | sort
+
+          log ""
+          log "以下运行记录保持原样（运行中/排队中/等待审批等，绝不删除）："
+          if [ "${SKIP_NOT_COMPLETED}" -gt 0 ]; then
+            awk -F'\t' '$1 == "skip_not_completed" { printf "  [KEEP] run_id=%s status=%s workflow=%s created_at=%s\n", $2, $8, $4, $5 }' "${PLAN}"
+          else
+            log "  （无）"
+          fi
+          if [ "$(count_decision skip_self)" -gt 0 ]; then
+            log "以下为本次清理自身的运行记录（永不删除本次运行）："
+            awk -F'\t' '$1 == "skip_self" { printf "  [KEEP] run_id=%s workflow=%s\n", $2, $4 }' "${PLAN}"
+          fi
+          if [ "$(count_decision skip_non_terminal)" -gt 0 ]; then
+            log "以下记录已结束但结论不是终态（例如仍需人工审批），保守保留："
+            awk -F'\t' '$1 == "skip_non_terminal" { printf "  [KEEP] run_id=%s conclusion=%s workflow=%s\n", $2, $6, $4 }' "${PLAN}"
+          fi
+
+          log ""
+          log "=== 3/4 逐条删除（待处理 ${PLANNED} 条）==="
+          DELETED=0
+          ALREADY_GONE=0
+          FAILED=0
+          PROCESSED=0
+
+          while IFS=$'\t' read -r _decision run_id _rank wf_name created_at conclusion branch _status; do
+            [ -z "${run_id}" ] && continue
+            PROCESSED=$((PROCESSED + 1))
+            info="run_id=${run_id} workflow=${wf_name} created_at=${created_at} conclusion=${conclusion} branch=${branch}"
+
+            if [ "${DRY_RUN}" = "true" ]; then
+              log "[DRY-RUN] 待删除 ${info}"
+              continue
+            fi
+
+            delete_err="$(gh api -X DELETE \
+              -H 'Accept: application/vnd.github+json' \
+              -H 'X-GitHub-Api-Version: 2022-11-28' \
+              "/repos/${REPO}/actions/runs/${run_id}" 2>&1)"
+            delete_rc=$?
+
+            if [ "${delete_rc}" -eq 0 ]; then
+              DELETED=$((DELETED + 1))
+              log "[DELETED] ${info}"
+            else
+              case "${delete_err}" in
+                *'HTTP 404'*)
+                  ALREADY_GONE=$((ALREADY_GONE + 1))
+                  log "[GONE] ${info}（404：记录已不存在，按已清理处理）"
+                  ;;
+                *)
+                  FAILED=$((FAILED + 1))
+                  short_err="$(printf '%s' "${delete_err}" | tr '\n' ' ' | cut -c1-300)"
+                  log "[FAILED] ${info} error=${short_err}"
+                  printf '%s\t%s\t%s\t%s\n' "${run_id}" "${wf_name}" "${created_at}" "${short_err}" >> "${FAILED_LIST}"
+                  ;;
+              esac
+            fi
+
+            sleep "${DELETE_INTERVAL_SECONDS}"
+          done < <(awk -F'\t' '$1 == "delete"' "${PLAN}")
+
+          if [ "${PROCESSED}" -ne "${PLANNED}" ]; then
+            log "::warning::计划删除 ${PLANNED} 条，实际处理 ${PROCESSED} 条"
+          fi
+
+          log ""
+          log "=== 4/4 汇总 ==="
+          {
+            printf '### 工作流运行记录清理报告\n\n'
+            printf '| 项目 | 数值 |\n| --- | --- |\n'
+            printf '| 触发方式 | %s |\n' "${EVENT_NAME}"
+            printf '| 演练模式 | %s |\n' "${DRY_RUN}"
+            printf '| 拉取到的运行记录 | %s |\n' "${TOTAL_RUNS}"
+            printf '| 其中 status=completed | %s |\n' "${COMPLETED}"
+            printf '| 计划删除 | %s |\n' "${PLANNED}"
+            printf '| 删除成功 | %s |\n' "${DELETED}"
+            printf '| 已不存在（404） | %s |\n' "${ALREADY_GONE}"
+            printf '| 删除失败 | %s |\n' "${FAILED}"
+            if [ "${FAILED}" -gt 0 ]; then
+              printf '\n失败明细（最多 20 条）：\n\n| run_id | 工作流 | 创建时间 | 错误 |\n| --- | --- | --- | --- |\n'
+              awk -F'\t' 'NR <= 20 { printf "| %s | %s | %s | %s |\n", $1, $2, $3, $4 }' "${FAILED_LIST}"
+            fi
+          } >> "${SUMMARY_FILE}"
+
+          log "总记录 ${TOTAL_RUNS} 条，completed ${COMPLETED} 条，计划删除 ${PLANNED} 条"
+          log "删除成功 ${DELETED} 条，已不存在 ${ALREADY_GONE} 条，删除失败 ${FAILED} 条"
+
+          if [ "${FAILED}" -gt 0 ]; then
+            log "::error::有 ${FAILED} 条运行记录删除失败，其余记录已处理完毕；这些记录会在下次运行时重试"
+            exit 1
+          fi
+
+          if [ "${DRY_RUN}" = "true" ]; then
+            log "演练模式结束：未删除任何记录。确认计划无误后，用 dry_run=false 重新触发即可执行实际删除。"
+          fi
+          exit 0
